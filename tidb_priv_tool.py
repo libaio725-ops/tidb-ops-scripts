@@ -19,59 +19,81 @@ def get_conn(args):
     )
 
 
-def backup(conn, output_file):
+def fetch_privileges(conn):
+    """获取当前库所有账号/角色的标准化权限语句"""
+    result = []
     with conn.cursor() as cur:
         cur.execute("SELECT User, Host FROM mysql.user ORDER BY User, Host")
-        users = cur.fetchall()
+        for user, host in cur.fetchall():
+            acc = f"'{user}'@'{host}'"
+            stmts = []
 
-        with open(output_file, "w", encoding="utf-8") as f:
-            f.write(f"-- TiDB 5.4 Privilege Backup at {datetime.now():%Y-%m-%d %H:%M:%S}\n\n")
+            cur.execute(f"SHOW CREATE USER {acc}")
+            raw_create = cur.fetchone()[0]
+            safe_create = re.sub(r"^CREATE USER\s+", "CREATE USER IF NOT EXISTS ", raw_create, count=1)
+            stmts.append(f"{safe_create};")
 
-            for user, host in users:
-                acc = f"'{user}'@'{host}'"
-                f.write(f"-- Account: {acc}\n")
+            cur.execute(f"SHOW GRANTS FOR {acc}")
+            for (grant_sql,) in cur.fetchall():
+                stmts.append(f"{grant_sql};")
 
-                # 1. 导出账号/角色定义
-                cur.execute(f"SHOW CREATE USER {acc}")
-                raw_create = cur.fetchone()[0]
-                safe_create = re.sub(r"^CREATE USER\s+", "CREATE USER IF NOT EXISTS ", raw_create, count=1)
-                f.write(f"{safe_create};\n")
+            cur.execute(
+                "SELECT DEFAULT_ROLE_USER, DEFAULT_ROLE_HOST FROM mysql.default_roles "
+                "WHERE USER=%s AND HOST=%s ORDER BY DEFAULT_ROLE_USER, DEFAULT_ROLE_HOST",
+                (user, host),
+            )
+            roles = cur.fetchall()
+            if roles:
+                role_list = ", ".join(f"'{ru}'@'{rh}'" for ru, rh in roles)
+                stmts.append(f"SET DEFAULT ROLE {role_list} TO {acc};")
 
-                # 2. 导出静态权限、动态权限及角色授予
-                cur.execute(f"SHOW GRANTS FOR {acc}")
-                for (grant_sql,) in cur.fetchall():
-                    f.write(f"{grant_sql};\n")
+            result.append((acc, stmts))
+    return result
 
-                # 3. 导出默认激活角色
-                cur.execute(
-                    "SELECT DEFAULT_ROLE_USER, DEFAULT_ROLE_HOST FROM mysql.default_roles "
-                    "WHERE USER=%s AND HOST=%s",
-                    (user, host),
-                )
-                roles = cur.fetchall()
-                if roles:
-                    role_list = ", ".join(f"'{ru}'@'{rh}'" for ru, rh in roles)
-                    f.write(f"SET DEFAULT ROLE {role_list} TO {acc};\n")
 
-                f.write("\n")
+def backup(conn, output_file):
+    privs = fetch_privileges(conn)
+    with open(output_file, "w", encoding="utf-8") as f:
+        f.write(f"-- TiDB 5.4 Privilege Backup at {datetime.now():%Y-%m-%d %H:%M:%S}\n\n")
+        for acc, stmts in privs:
+            f.write(f"-- Account: {acc}\n")
+            f.write("\n".join(stmts) + "\n\n")
 
     os.chmod(output_file, 0o600)
-    print(f"全量备份完成: {output_file} (共 {len(users)} 个账号/角色)")
+    print(f"全量备份完成: {output_file} (共 {len(privs)} 个账号/角色)")
 
 
 def restore(conn, input_file, dry_run=False):
     with open(input_file, "r", encoding="utf-8") as f:
-        stmts = [line.strip() for line in f if line.strip() and not line.strip().startswith("--")]
+        bak_stmts = [line.strip() for line in f if line.strip() and not line.strip().startswith("--")]
+
+    if dry_run:
+        cur_stmts = {s for _, stmts in fetch_privileges(conn) for s in stmts}
+        bak_set = set(bak_stmts)
+
+        to_add = [s for s in bak_stmts if s not in cur_stmts]
+        extra = sorted(cur_stmts - bak_set)
+
+        print(f"=== Dry-Run 权限比对 ({conn.host}:{conn.port}) ===")
+        print(f"一致: {len(bak_set & cur_stmts)} 条 | 缺失(待恢复): {len(to_add)} 条 | 库中多出: {len(extra)} 条\n")
+        for s in to_add:
+            print(f"[+ 缺失] {s}")
+        for s in extra:
+            print(f"[- 多出] {s}")
+        return
+
+    confirm = input(
+        f"已连接 {conn.host}:{conn.port}，确认执行 {len(bak_stmts)} 条恢复语句？(yes/no): "
+    ).strip().lower()
+    if confirm != "yes":
+        print("已取消执行。")
+        return
 
     with conn.cursor() as cur:
-        for sql in stmts:
-            if dry_run:
-                print(f"[DRY-RUN] {sql}")
-            else:
-                cur.execute(sql)
-                print(f"[OK] {sql}")
-
-    print(f"{'预演' if dry_run else '恢复'}完成，共处理 {len(stmts)} 条语句。")
+        for sql in bak_stmts:
+            cur.execute(sql)
+            print(f"[OK] {sql}")
+    print(f"恢复完成，共执行 {len(bak_stmts)} 条语句。")
 
 
 def main():
@@ -88,7 +110,7 @@ def main():
 
     p_res = sub.add_parser("restore", help="恢复权限")
     p_res.add_argument("-f", "--file", required=True, help="备份 SQL 文件路径")
-    p_res.add_argument("--dry-run", action="store_true", help="仅打印将要执行的 SQL，不实际落库")
+    p_res.add_argument("--dry-run", action="store_true", help="连接数据库做权限比对，不实际执行")
 
     args = parser.parse_args()
     conn = get_conn(args)
