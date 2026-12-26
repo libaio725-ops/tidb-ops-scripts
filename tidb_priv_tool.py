@@ -19,8 +19,34 @@ def get_conn(args):
     )
 
 
+def grant_to_revoke(grant_sql):
+    """将 SHOW GRANTS 的单条输出转换为对应的回收语句，无需回收时返回 None"""
+    s = grant_sql.strip().rstrip(";")
+    with_grant = bool(re.search(r"\s+WITH\s+GRANT\s+OPTION$", s, re.IGNORECASE))
+    if with_grant:
+        s = re.sub(r"\s+WITH\s+GRANT\s+OPTION$", "", s, flags=re.IGNORECASE)
+
+    # 权限授予: GRANT <privs> ON <scope> TO <acc>
+    m = re.match(r"^GRANT\s+(.+?)\s+ON\s+(.+?)\s+TO\s+(.+)$", s, re.IGNORECASE)
+    if m:
+        privs, scope, acc = m.groups()
+        if privs.strip().upper() == "USAGE":
+            return None  # USAGE 为无权限占位，无需回收
+        if with_grant:
+            privs += ", GRANT OPTION"
+        return f"REVOKE {privs} ON {scope} FROM {acc}"
+
+    # 角色授予: GRANT <roles> TO <acc>
+    m = re.match(r"^GRANT\s+(.+?)\s+TO\s+(.+)$", s, re.IGNORECASE)
+    if m:
+        roles, acc = m.groups()
+        return f"REVOKE {roles} FROM {acc}"
+
+    return None
+
+
 def fetch_privileges(conn):
-    """获取当前库所有账号/角色的创建语句与权限语句"""
+    """获取当前库所有账号/角色的创建语句、权限语句及对应回收语句"""
     result = []
     with conn.cursor() as cur:
         cur.execute("SELECT User, Host FROM mysql.user ORDER BY User, Host")
@@ -32,9 +58,13 @@ def fetch_privileges(conn):
             create_stmt = re.sub(r"^CREATE USER\s+", "CREATE USER IF NOT EXISTS ", raw_create, count=1) + ";"
 
             priv_stmts = []
+            revoke_stmts = []
             cur.execute(f"SHOW GRANTS FOR {acc}")
             for (grant_sql,) in cur.fetchall():
                 priv_stmts.append(f"{grant_sql};")
+                revoke_sql = grant_to_revoke(grant_sql)
+                if revoke_sql:
+                    revoke_stmts.append(f"{revoke_sql};")
 
             cur.execute(
                 "SELECT DEFAULT_ROLE_USER, DEFAULT_ROLE_HOST FROM mysql.default_roles "
@@ -46,28 +76,38 @@ def fetch_privileges(conn):
                 role_list = ", ".join(f"'{ru}'@'{rh}'" for ru, rh in roles)
                 priv_stmts.append(f"SET DEFAULT ROLE {role_list} TO {acc};")
 
-            result.append((acc, create_stmt, priv_stmts))
+            # 回收顺序与授予相反；有默认角色时先关闭默认角色再回收
+            revoke_stmts = list(reversed(revoke_stmts))
+            if roles:
+                revoke_stmts.insert(0, f"SET DEFAULT ROLE NONE TO {acc};")
+
+            result.append((acc, create_stmt, priv_stmts, revoke_stmts))
     return result
 
 
 def backup(conn):
     privs = fetch_privileges(conn)
-    ts = f"{datetime.now():%Y-%m-%d %H:%M:%S}"
-    prefix = f"priv_{datetime.now():%Y%m%d_%H%M%S}"
+    ts = f"{datetime.now():%Y-%m-%d}"
+    prefix = f"priv_{datetime.now():%Y%m%d}"
     users_file = f"{prefix}_users.sql"
     grants_file = f"{prefix}_grants.sql"
+    revokes_file = f"{prefix}_revokes.sql"
 
-    with open(users_file, "w", encoding="utf-8") as fu, open(grants_file, "w", encoding="utf-8") as fg:
+    with open(users_file, "w", encoding="utf-8") as fu, open(grants_file, "w", encoding="utf-8") as fg, open(revokes_file, "w", encoding="utf-8") as fr:
         fu.write(f"--  Users Backup at {ts}\n\n")
         fg.write(f"--  Grants Backup at {ts}\n\n")
+        fr.write(f"--  Revokes (对应 Grants 的回收语句) at {ts}\n")
+        fr.write("-- 注意: REVOKE 为精确匹配，目标端不存在对应授权时会报错 (ERROR 1141)，执行前请先核对\n\n")
 
-        for acc, create_stmt, priv_stmts in privs:
+        for acc, create_stmt, priv_stmts, revoke_stmts in privs:
             fu.write(f"-- Account: {acc}\n{create_stmt}\n\n")
             fg.write(f"-- Account: {acc}\n" + "\n".join(priv_stmts) + "\n\n")
+            fr.write(f"-- Account: {acc}\n" + "\n".join(revoke_stmts) + "\n\n")
 
     os.chmod(users_file, 0o600)
     os.chmod(grants_file, 0o600)
-    print(f"全量备份完成 (共 {len(privs)} 个账号/角色):\n  用户文件: {users_file}\n  权限文件: {grants_file}")
+    os.chmod(revokes_file, 0o600)
+    print(f"全量备份完成 (共 {len(privs)} 个账号/角色):\n  用户文件: {users_file}\n  权限文件: {grants_file}\n  回收文件: {revokes_file}")
 
 
 def restore(conn, input_files, dry_run=False):
@@ -83,7 +123,7 @@ def restore(conn, input_files, dry_run=False):
     has_grants = any(not s.upper().startswith("CREATE USER ") for s in bak_stmts)
 
     cur_stmts = set()
-    for _, create_stmt, priv_stmts in fetch_privileges(conn):
+    for _, create_stmt, priv_stmts, _ in fetch_privileges(conn):
         if has_users:
             cur_stmts.add(create_stmt)
         if has_grants:
