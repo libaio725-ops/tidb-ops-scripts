@@ -74,20 +74,47 @@ def confirm_execute(action: str) -> bool:
     return input(f"\n[二次确认] 即将正式执行「{action}」，请输入 yes 继续: ").strip().lower() == "yes"
 
 
+def write_backup(grant_sections: list[tuple[str, list[str]]], default_role_backups: list[str], log: logging.Logger) -> Path:
+    """权限快照落盘并校验（失败直接中止），dry-run 与 execute 共用；按账号分组"""
+    Path("backups").mkdir(exist_ok=True)
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    backup_file = Path(f"backups/rollback_grants_{ts}.sql")
+    content = ["-- TiDB Grants Rollback Backup"]
+    for acc, stmts in grant_sections:
+        content += [f"-- Account: {acc}"] + stmts + [""]
+    content += ["-- Default Roles"] + default_role_backups
+    backup_file.write_text("\n".join(content) + "\n", encoding="utf-8")
+    if not backup_file.is_file() or backup_file.stat().st_size == 0:
+        log.error("备份文件写入校验失败，已中止操作！")
+        sys.exit(1)
+    log.info(f"权限快照已备份至: {backup_file}")
+    return backup_file
+
+
 def run_rollback(conn: pymysql.Connection, sql_file: str, execute: bool, log: logging.Logger):
     path = Path(sql_file)
     if not path.is_file():
         log.error(f"回滚文件不存在: {sql_file}")
         sys.exit(1)
 
-    stmts = [
-        line.strip().rstrip(";")
-        for line in path.read_text(encoding="utf-8").splitlines()
-        if line.strip() and not line.strip().startswith(("--", "#"))
-    ]
+    stmts = []  # (账号标签, SQL)，账号取自备份文件的 -- Account: 分段头
+    acc = None
+    for line in path.read_text(encoding="utf-8").splitlines():
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        if s.startswith("-- Account:"):
+            acc = s[len("-- Account:"):].strip()
+            continue
+        if s.startswith("-- Default Roles"):
+            acc = None
+            continue
+        if s.startswith("--"):
+            continue
+        stmts.append((acc, s.rstrip(";")))
     log.info(f"模式: {'EXECUTE' if execute else 'DRY-RUN'} | 回滚文件: {sql_file} | 共 {len(stmts)} 条 SQL")
-    for sql in stmts:
-        log.info(f"  [ROLLBACK] {sql};")
+    for acc, sql in stmts:
+        log.info(f"  [ROLLBACK] [{acc or '默认角色'}] {sql};")
 
     if not execute:
         log.info("Dry-Run 结束，未执行任何变更。确认无误后请添加 --execute 参数。")
@@ -97,9 +124,9 @@ def run_rollback(conn: pymysql.Connection, sql_file: str, execute: bool, log: lo
         return
 
     with conn.cursor() as cur:
-        for sql in stmts:
+        for acc, sql in stmts:
             cur.execute(sql)
-            log.info(f"  [OK] {sql};")
+            log.info(f"  [OK] [{acc or '默认角色'}] {sql};")
     log.info("权限回滚完成。")
 
 
@@ -124,15 +151,19 @@ def run_revoke(conn: pymysql.Connection, whitelist: set[str], execute: bool, log
             log.info("未发现需要回收权限的非白名单账号。")
             return
 
-        # 3. 采集权限快照、默认角色与待执行的 REVOKE 语句
-        grant_backups, default_role_backups, revoke_stmts = [], [], []
+        # 3. 采集权限快照、默认角色与待执行的 REVOKE 语句（按账号分组）
+        grant_sections, revoke_sections, default_role_backups = [], [], []
         for user, host in targets:
+            acc = f"'{user}'@'{host}'"
+            acct_grants, acct_revokes = [], []
             cur.execute("SHOW GRANTS FOR %s@%s", (user, host))
             for (grant_sql,) in cur.fetchall():
-                grant_backups.append(f"{grant_sql};")
+                acct_grants.append(f"{grant_sql};")
                 rev = grant_to_revoke(grant_sql)
                 if rev:
-                    revoke_stmts.append(rev)
+                    acct_revokes.append(rev)
+            grant_sections.append((acc, acct_grants))
+            revoke_sections.append((acc, acct_revokes))
 
             cur.execute(
                 "SELECT DEFAULT_ROLE_USER, DEFAULT_ROLE_HOST FROM mysql.default_roles "
@@ -140,36 +171,37 @@ def run_revoke(conn: pymysql.Connection, whitelist: set[str], execute: bool, log
             )
             def_roles = [f"'{r[0]}'@'{r[1]}'" for r in cur.fetchall()]
             if def_roles:
-                default_role_backups.append(f"SET DEFAULT ROLE {', '.join(def_roles)} TO '{user}'@'{host}';")
+                default_role_backups.append(f"SET DEFAULT ROLE {', '.join(def_roles)} TO {acc};")
 
-    log.info(f"模式: {'EXECUTE' if execute else 'DRY-RUN'} | 目标账号: {len(targets)} 个 | 待执行 REVOKE: {len(revoke_stmts)} 条")
-    for sql in revoke_stmts:
-        log.info(f"  [REVOKE] {sql};")
+    total_grants = sum(len(s) for _, s in grant_sections)
+    total_revokes = sum(len(s) for _, s in revoke_sections)
+    log.info(f"模式: {'EXECUTE' if execute else 'DRY-RUN'} | 目标账号: {len(targets)} 个 | 待执行 REVOKE: {total_revokes} 条")
+    for acc, revs in revoke_sections:
+        if not revs:
+            log.info(f"  账号 {acc}: 仅 USAGE，无需回收")
+            continue
+        log.info(f"  账号 {acc}: 待回收 {len(revs)} 条")
+        for sql in revs:
+            log.info(f"    [REVOKE] {sql};")
 
     if not execute:
-        log.info(f"（将备份 {len(grant_backups)} 条 GRANT + {len(default_role_backups)} 条 DEFAULT ROLE）")
-        log.info("Dry-Run 结束，未执行任何变更。确认无误后请添加 --execute 参数。")
+        log.info(f"（将备份 {total_grants} 条 GRANT + {len(default_role_backups)} 条 DEFAULT ROLE）")
+        write_backup(grant_sections, default_role_backups, log)
+        log.info("Dry-Run 结束，未执行任何变更（备份快照已落盘）。确认无误后请添加 --execute 参数。")
         return
     if not confirm_execute(f"回收 {len(targets)} 个账号的权限"):
         log.info("已取消操作。")
         return
 
     # 4. 备份落盘并校验（失败直接中止）
-    Path("backups").mkdir(exist_ok=True)
-    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-    backup_file = Path(f"backups/rollback_grants_{ts}.sql")
-    content = ["-- TiDB Grants Rollback Backup"] + grant_backups + ["", "-- Default Roles"] + default_role_backups
-    backup_file.write_text("\n".join(content) + "\n", encoding="utf-8")
-    if not backup_file.is_file() or backup_file.stat().st_size == 0:
-        log.error("备份文件写入校验失败，已中止回收操作！")
-        sys.exit(1)
-    log.info(f"权限快照已备份至: {backup_file}")
+    write_backup(grant_sections, default_role_backups, log)
 
     # 5. 执行回收
     with conn.cursor() as cur:
-        for sql in revoke_stmts:
-            cur.execute(sql)
-            log.info(f"  [OK] {sql};")
+        for acc, revs in revoke_sections:
+            for sql in revs:
+                cur.execute(sql)
+                log.info(f"  [OK] [{acc}] {sql};")
 
         # 6. 等待各节点自动同步权限缓存后双重复核（无需 FLUSH PRIVILEGES）
         log.info("等待 2 秒同步集群权限缓存，开始复核...")
