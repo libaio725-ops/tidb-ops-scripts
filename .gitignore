@@ -4,3 +4,4 @@ __pycache__/
 .env
 backups/
 logs/
+tidb_cutover_tools/config.yaml
