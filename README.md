@@ -16,7 +16,7 @@ tidb-ops-scripts/
 
 ## 环境准备
 
-- **Python 3.10+**
+- **Python 3.6+**
 - 安装依赖：
 
 ```bash

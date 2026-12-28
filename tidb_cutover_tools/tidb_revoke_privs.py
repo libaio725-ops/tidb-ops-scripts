@@ -9,6 +9,7 @@ import sys
 import time
 from datetime import datetime
 from pathlib import Path
+from typing import List, Optional, Set, Tuple
 
 import pymysql
 import yaml
@@ -43,7 +44,7 @@ def get_conn(cfg: dict) -> pymysql.Connection:
     )
 
 
-def grant_to_revoke(grant_sql: str) -> str | None:
+def grant_to_revoke(grant_sql: str) -> Optional[str]:
     """将单条 SHOW GRANTS 语句转换为 REVOKE 语句（兼容普通权限与 RBAC 角色）"""
     sql = grant_sql.strip().rstrip(";")
     if re.match(r"^GRANT\s+USAGE\s+ON\s+\*\.\*", sql, re.I):
@@ -74,7 +75,7 @@ def confirm_execute(action: str) -> bool:
     return input(f"\n[二次确认] 即将正式执行「{action}」，请输入 yes 继续: ").strip().lower() == "yes"
 
 
-def write_backup(grant_sections: list[tuple[str, list[str]]], default_role_backups: list[str], log: logging.Logger) -> Path:
+def write_backup(grant_sections: List[Tuple[str, List[str]]], default_role_backups: List[str], log: logging.Logger) -> Path:
     """权限快照落盘并校验（失败直接中止），dry-run 与 execute 共用；按账号分组"""
     Path("backups").mkdir(exist_ok=True)
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -131,7 +132,7 @@ def run_rollback(conn: pymysql.Connection, sql_file: str, execute: bool, log: lo
     log.info("权限回滚完成。")
 
 
-def run_revoke(conn: pymysql.Connection, whitelist: set[str], execute: bool, log: logging.Logger):
+def run_revoke(conn: pymysql.Connection, whitelist: Set[str], execute: bool, log: logging.Logger):
     with conn.cursor() as cur:
         # 1. 识别已分配的 Role，避免误操作 Role 本身
         cur.execute("SELECT DISTINCT FROM_USER, FROM_HOST FROM mysql.role_edges")

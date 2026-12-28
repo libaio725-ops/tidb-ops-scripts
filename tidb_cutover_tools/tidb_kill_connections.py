@@ -8,6 +8,7 @@ import sys
 import time
 from datetime import datetime
 from pathlib import Path
+from typing import List, Set, Tuple
 
 import pymysql
 import yaml
@@ -43,7 +44,7 @@ def get_conn(cfg: dict, host: str = None, port: int = None) -> pymysql.Connectio
     )
 
 
-def get_tidb_nodes(cfg: dict, entry_conn: pymysql.Connection) -> list[str]:
+def get_tidb_nodes(cfg: dict, entry_conn: pymysql.Connection) -> List[str]:
     if cfg.get("tidb_nodes"):
         return cfg["tidb_nodes"]
     with entry_conn.cursor() as cur:
@@ -51,7 +52,7 @@ def get_tidb_nodes(cfg: dict, entry_conn: pymysql.Connection) -> list[str]:
         return [row[0] for row in cur.fetchall()]
 
 
-def fetch_node_sessions(cfg: dict, node: str, whitelist: set[str]) -> list[tuple]:
+def fetch_node_sessions(cfg: dict, node: str, whitelist: Set[str]) -> List[Tuple]:
     host, port = node.rsplit(":", 1)
     conn = get_conn(cfg, host=host, port=int(port))
     try:
