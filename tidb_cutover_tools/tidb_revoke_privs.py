@@ -38,7 +38,7 @@ def load_config(path: str) -> dict:
 def get_conn(cfg: dict) -> pymysql.Connection:
     c = cfg["connection"]
     return pymysql.connect(
-        host=c["host"], port=int(c["port"]), user=c["user"], password=c["password"],
+        host=c["host"], port=int(c["port"]), user=c["user"], password=c.get("password") or "",
         charset="utf8mb4", autocommit=True, connect_timeout=5,
     )
 
@@ -112,7 +112,8 @@ def run_rollback(conn: pymysql.Connection, sql_file: str, execute: bool, log: lo
         if s.startswith("--"):
             continue
         stmts.append((acc, s.rstrip(";")))
-    log.info(f"模式: {'EXECUTE' if execute else 'DRY-RUN'} | 回滚文件: {sql_file} | 共 {len(stmts)} 条 SQL")
+    log.info(f"模式: {'EXECUTE' if execute else 'DRY-RUN'}")
+    log.info(f"回滚文件: {sql_file} (共 {len(stmts)} 条 SQL)")
     for acc, sql in stmts:
         log.info(f"  [ROLLBACK] [{acc or '默认角色'}] {sql};")
 
@@ -175,7 +176,9 @@ def run_revoke(conn: pymysql.Connection, whitelist: set[str], execute: bool, log
 
     total_grants = sum(len(s) for _, s in grant_sections)
     total_revokes = sum(len(s) for _, s in revoke_sections)
-    log.info(f"模式: {'EXECUTE' if execute else 'DRY-RUN'} | 目标账号: {len(targets)} 个 | 待执行 REVOKE: {total_revokes} 条")
+    log.info(f"模式: {'EXECUTE' if execute else 'DRY-RUN'}")
+    log.info(f"目标账号: {len(targets)} 个")
+    log.info(f"待执行 REVOKE: {total_revokes} 条")
     for acc, revs in revoke_sections:
         if not revs:
             log.info(f"  账号 {acc}: 仅 USAGE，无需回收")
@@ -224,7 +227,7 @@ def run_revoke(conn: pymysql.Connection, whitelist: set[str], execute: bool, log
 
 
 def main():
-    parser = argparse.ArgumentParser(description="TiDB 5.4 权限回收与回滚工具")
+    parser = argparse.ArgumentParser(description="TiDB 权限回收与回滚工具")
     parser.add_argument("-c", "--config", default="config.yaml", help="配置文件路径")
     parser.add_argument("--execute", action="store_true", help="正式执行（默认 Dry-Run）")
     parser.add_argument("--rollback", metavar="SQL_FILE", help="指定备份 SQL 文件执行回滚")
@@ -235,7 +238,8 @@ def main():
     whitelist = set(cfg.get("whitelist_users") or []) | {"root"}
     c = cfg["connection"]
     log.info(f"连接集群: {c['host']}:{c['port']} (user={c['user']})")
-    log.info(f"排除用户(白名单): {sorted(whitelist)}")
+    if not args.rollback:
+        log.info(f"排除用户(白名单): {sorted(whitelist)}")
 
     conn = get_conn(cfg)
     try:

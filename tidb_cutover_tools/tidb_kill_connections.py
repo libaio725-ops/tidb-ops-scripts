@@ -38,7 +38,7 @@ def get_conn(cfg: dict, host: str = None, port: int = None) -> pymysql.Connectio
     c = cfg["connection"]
     return pymysql.connect(
         host=host or c["host"], port=int(port or c["port"]),
-        user=c["user"], password=c["password"],
+        user=c["user"], password=c.get("password") or "",
         charset="utf8mb4", autocommit=True, connect_timeout=5,
     )
 
@@ -47,7 +47,7 @@ def get_tidb_nodes(cfg: dict, entry_conn: pymysql.Connection) -> list[str]:
     if cfg.get("tidb_nodes"):
         return cfg["tidb_nodes"]
     with entry_conn.cursor() as cur:
-        cur.execute("SELECT INSTANCE FROM INFORMATION_SCHEMA.CLUSTER_INFO WHERE TYPE = 'tidb'")
+        cur.execute("SELECT INSTANCE FROM INFORMATION_SCHEMA.CLUSTER_INFO WHERE TYPE = 'tidb' ORDER BY INSTANCE")
         return [row[0] for row in cur.fetchall()]
 
 
@@ -84,7 +84,9 @@ def main():
             cur.execute("SELECT VERSION()")
             version = cur.fetchone()[0]
         nodes = get_tidb_nodes(cfg, entry_conn)
-        log.info(f"集群版本: {version} | 模式: {'EXECUTE' if args.execute else 'DRY-RUN'} | 发现 TiDB 节点: {nodes}")
+        log.info(f"集群版本: {version}")
+        log.info(f"模式: {'EXECUTE' if args.execute else 'DRY-RUN'}")
+        log.info(f"发现 TiDB 节点: {nodes}")
 
         # 1. 采集全集群待清理会话
         node_targets = {}

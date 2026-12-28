@@ -11,8 +11,10 @@ tidb_nodes: []
   # - "192.0.2.2:4000"
 
 # 强制白名单（按 User 名匹配，绝对不回收权限、不 Kill 连接）
+# 注意：脚本通过 mysql.role_edges 自动跳过已分配的 RBAC 角色；若存在已创建但未授予任何用户的孤立角色，需手动加入白名单
 whitelist_users:
   - "root"
   # - "ticdc_user"
   # - "dm_user"
   # - "monitor_user"
+  # - "unused_role"
