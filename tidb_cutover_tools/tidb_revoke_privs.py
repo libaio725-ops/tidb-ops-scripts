@@ -233,9 +233,15 @@ def main():
     log = setup_logger()
     cfg = load_config(args.config)
     whitelist = set(cfg.get("whitelist_users") or []) | {"root"}
+    c = cfg["connection"]
+    log.info(f"连接集群: {c['host']}:{c['port']} (user={c['user']}) | 排除用户(白名单): {sorted(whitelist)}")
 
     conn = get_conn(cfg)
     try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT VERSION()")
+            version = cur.fetchone()[0]
+        log.info(f"集群版本: {version}")
         if args.rollback:
             run_rollback(conn, args.rollback, args.execute, log)
         else:

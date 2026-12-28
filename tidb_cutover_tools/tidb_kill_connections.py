@@ -74,11 +74,16 @@ def main():
     log = setup_logger()
     cfg = load_config(args.config)
     whitelist = set(cfg.get("whitelist_users") or []) | {"root"}
+    c = cfg["connection"]
+    log.info(f"连接集群: {c['host']}:{c['port']} (user={c['user']}) | 排除用户(白名单): {sorted(whitelist)}")
 
     entry_conn = get_conn(cfg)
     try:
+        with entry_conn.cursor() as cur:
+            cur.execute("SELECT VERSION()")
+            version = cur.fetchone()[0]
         nodes = get_tidb_nodes(cfg, entry_conn)
-        log.info(f"模式: {'EXECUTE' if args.execute else 'DRY-RUN'} | 发现 TiDB 节点: {nodes}")
+        log.info(f"集群版本: {version} | 模式: {'EXECUTE' if args.execute else 'DRY-RUN'} | 发现 TiDB 节点: {nodes}")
 
         # 1. 采集全集群待清理会话
         node_targets = {}
