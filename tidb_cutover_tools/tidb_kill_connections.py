@@ -75,7 +75,8 @@ def main():
     cfg = load_config(args.config)
     whitelist = set(cfg.get("whitelist_users") or []) | {"root"}
     c = cfg["connection"]
-    log.info(f"连接集群: {c['host']}:{c['port']} (user={c['user']}) | 排除用户(白名单): {sorted(whitelist)}")
+    log.info(f"连接集群: {c['host']}:{c['port']} (user={c['user']})")
+    log.info(f"排除用户(白名单): {sorted(whitelist)}")
 
     entry_conn = get_conn(cfg)
     try:
